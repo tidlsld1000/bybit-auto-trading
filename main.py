@@ -136,7 +136,7 @@ class Bot:
     def available_usdt(self) -> Decimal:
         info = self.signed_request("GET", "/v5/account/info")
         if info.get("marginMode") != "ISOLATED_MARGIN":
-            raise RuntimeError("V7.3 requires verified isolated margin mode")
+            raise RuntimeError("V7.5 requires verified isolated margin mode")
         accounts = self.signed_request("GET", "/v5/account/wallet-balance", {"accountType": "UNIFIED", "coin": "USDT"})["list"]
         if len(accounts) != 1:
             raise RuntimeError("Unexpected account response")
@@ -271,12 +271,12 @@ class Bot:
         if self.last_tick is not None and now - self.last_tick > 5:
             self.clear_auto()
         self.last_tick = now
-        self.samples = [(t,p) for t,p in self.samples if now-t <= (60 if self.test_mode else 3600)]
+        self.samples = [(t,p) for t,p in self.samples if now-t <= (60 if self.test_mode else 1800)]
         if self.candidate:
             side, level, started = self.candidate
             if (price < level if side == "Buy" else price > level):
                 self.candidate = None
-            elif now-started >= (3 if self.test_mode else 600):
+            elif now-started >= (3 if self.test_mode else 300):
                 self.clear_auto()
                 self.place_entry(symbol, price, side)
                 return
@@ -443,7 +443,7 @@ class Bot:
     def extra_command(self, cmd, parts):
         with self.lock:
             if cmd in ("/sl", "/tp", "/leverage", "/limit"):
-                return "V7.3 고정: 증거금 30%, 레버리지 10배, SL/TP ROI 10%"
+                return "V7.5 고정: 증거금 30%, 레버리지 10배, SL/TP ROI 10%"
             if cmd == "/available":
                 available = self.available_usdt()
                 return f"USDT sizing estimate: {available}\nMargin budget (30%): {available * Decimal('0.30')}"
@@ -478,7 +478,7 @@ class Bot:
             return self.help_text()
         cmd = parts[0].split("@", 1)[0].lower()
         if cmd == "/tp":
-            return "V7.3 익절 ROI +10% 고정"
+            return "V7.5 익절 ROI +10% 고정"
         if cmd in ("/testlong", "/testshort") and len(parts) == 2:
             with self.lock:
                 if not DEMO or parts[1].upper() != "BTCUSDT":
@@ -513,7 +513,7 @@ class Bot:
                     return "정지 및 관리 포지션/미확정 주문 정리 필요"
                 symbol = parts[1].upper()
                 if symbol != "BTCUSDT":
-                    return "V7.3 자동 반복은 BTCUSDT 전용"
+                    return "V7.5 자동 반복은 BTCUSDT 전용"
                 if any(dec(p.get("size") or 0)>0 for p in self.positions(symbol)) or self.open_orders(symbol):
                     return "기존 포지션/주문 존재"
                 self.state["auto_symbol"] = symbol
@@ -526,10 +526,10 @@ class Bot:
                 self.save()
                 if self.ws and self.ws.sock and self.ws.sock.connected:
                     self.ws.send(json.dumps({"op":"subscribe","args":[f"tickers.{symbol}"]}))
-                return "테스트 반복: 60초 / 1 USDT / 3초 / 잔액 30%" if self.test_mode else "자동 반복 설정: 3600초 / 500 USDT / 600초 / TP 10%"
+                return "테스트 반복: 60초 / 1 USDT / 3초 / 잔액 30%" if self.test_mode else "자동 반복 설정: 1800초 / 500 USDT / 300초 / TP 10%"
         if cmd == "/status":
             with self.lock:
-                return self.status() + f"\n모드: {'완화 테스트' if self.test_mode else '정상 전략'} | 자동 반복: {self.state.get('auto_symbol') or 'OFF'} | 후보: {self.candidate} | 관리: {self.state['managed']}"
+                return self.status() + f"\n모드: {'완화 테스트' if self.test_mode else '정상 전략'} | 자동 반복: {self.state.get('auto_symbol') or 'OFF'} | 관찰: {60 if self.test_mode else 1800}초 | 변동폭: {1 if self.test_mode else 500} USDT | 조건 유지: {3 if self.test_mode else 300}초 | 후보: {self.candidate} | 관리: {self.state['managed']}"
         extra = self.extra_command(cmd, parts)
         if extra is not None:
             return extra
@@ -599,7 +599,7 @@ class Bot:
 
     @staticmethod
     def help_text() -> str:
-        return ("Bybit V7.3 롱/숏 데모 봇\n/test BTCUSDT 완화 반복\n/testlong BTCUSDT 즉시 롱 1회\n/testshort BTCUSDT 즉시 숏 1회\n/auto BTCUSDT 자동 반복 설정\n"
+        return ("Bybit V7.5 롱/숏 데모 봇\n/test BTCUSDT 완화 반복\n/testlong BTCUSDT 즉시 롱 1회\n/testshort BTCUSDT 즉시 숏 1회\n/auto BTCUSDT 자동 반복 설정\n"
             "/watch BTCUSDT base 90000 rise 2% hold 10s\n/watch BTCUSDT base 90000 fall 2% hold 10s\n"
             "/limit     증거금 30% 고정\n"
             "/run       감시 시작\n/pause     신규 주문 감시 정지\n"

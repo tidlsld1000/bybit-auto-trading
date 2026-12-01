@@ -11,6 +11,7 @@ import os
 import threading
 import time
 import uuid
+from datetime import datetime, timezone, timedelta
 from decimal import Decimal, ROUND_DOWN, ROUND_UP
 from pathlib import Path
 from typing import Any
@@ -106,7 +107,7 @@ class Bot:
             for secret in (self.token, self.api_key, self.api_secret):
                 if secret:
                     detail = detail.replace(secret, "[HIDDEN]")
-        self.say(f"⚠️ V8.0 {message}" + (f"\n원인: {detail[:500]}" if detail else "") + "\n/status 및 거래소 확인")
+        self.say(f"⚠️ V8.1 {message}" + (f"\n원인: {detail[:500]}" if detail else "") + "\n/status 및 거래소 확인")
 
     def signed_request(self, method: str, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         if not self.api_key or not self.api_secret:
@@ -156,7 +157,7 @@ class Bot:
     def available_usdt(self) -> Decimal:
         info = self.signed_request("GET", "/v5/account/info")
         if info.get("marginMode") != "ISOLATED_MARGIN":
-            raise RuntimeError("V8.0 requires verified isolated margin mode")
+            raise RuntimeError("V8.1 requires verified isolated margin mode")
         accounts = self.signed_request("GET", "/v5/account/wallet-balance", {"accountType": "UNIFIED", "coin": "USDT"})["list"]
         if len(accounts) != 1:
             raise RuntimeError("Unexpected account response")
@@ -334,6 +335,11 @@ class Bot:
                         self.save()
                         self.feed_seen = time.monotonic()
                         self.say(f"{symbol}: 청산 확인, " + ("새 가격 감시 시작" if self.state["running"] else "자동매매 정지 상태"))
+                        if self.state.get("pnl_start_ms"):
+                            try:
+                                self.pnl_report()
+                            except Exception as exc:
+                                self.alert("pnl", "청산 손익 기록 갱신 실패. /pnl 재조회 가능.", exc)
                 except Exception as exc:
                     self.state["running"] = False
                     self.save()
@@ -434,8 +440,62 @@ class Bot:
             time.sleep(1)
         raise RuntimeError("청산 미확인; 재주문 금지, 거래소 확인 필요")
 
+    def pnl_report(self, history=False):
+        # Exchange closed-PnL records, not wallet balance changes or unrealised PnL.
+        start = self.state.get("pnl_start_ms")
+        if not start:
+            return "아직 손익 기록 시작 전입니다. /run 을 실행하세요."
+        end = int(time.time() * 1000)
+        records = {}
+        left = int(start)
+        while left <= end:
+            right = min(end, left + 7 * 86400000 - 1)
+            cursor = ""
+            seen = set()
+            while True:
+                params = {"category":"linear", "symbol":"BTCUSDT", "startTime":left,
+                          "endTime":right, "limit":100}
+                if cursor:
+                    params["cursor"] = cursor
+                result = self.signed_request("GET", "/v5/position/closed-pnl", params)
+                for row in result["list"]:
+                    stamp = int(row["updatedTime"])
+                    if int(start) <= stamp <= end:
+                        records[row["orderId"]] = {"time":stamp, "pnl":str(dec(row["closedPnl"])),
+                                                    "side":row.get("side", ""), "qty":row.get("qty", "")}
+                cursor = result.get("nextPageCursor") or ""
+                if not cursor:
+                    break
+                if cursor in seen:
+                    raise RuntimeError("Repeated closed-PnL cursor")
+                seen.add(cursor)
+            left = right + 1
+        # Save only after a complete successful fetch; never report partial totals.
+        self.state["pnl_records"] = records
+        self.save()
+        rows = sorted(records.values(), key=lambda r:r["time"], reverse=True)
+        vals = [dec(r["pnl"]) for r in rows]
+        profit = sum((v for v in vals if v > 0), Decimal(0))
+        loss = sum((-v for v in vals if v < 0), Decimal(0))
+        def stamp(ms):
+            return datetime.fromtimestamp(ms/1000, timezone(timedelta(hours=9))).strftime("%Y-%m-%d %H:%M:%S")
+        header = f"BTCUSDT 실현 손익 (USDT)\n시작: {stamp(start)} KST\n조회: {stamp(end)} KST"
+        if history:
+            lines = [f"{stamp(r['time'])} | {dec(r['pnl']):+.6f} USDT | 수량 {r['qty']}" for r in rows[:20]]
+            return header + f"\n최근 {min(20,len(rows))} / 전체 {len(rows)} 청산 기록\n" + ("\n".join(lines) or "청산 기록 없음")
+        return (header + f"\n누적 수익: +{profit:.6f}\n누적 손실: -{loss:.6f}"
+                f"\n순손익: {profit-loss:+.6f}\n수익 기록: {sum(v>0 for v in vals)}"
+                f" | 손실 기록: {sum(v<0 for v in vals)} | 본전: {sum(v==0 for v in vals)}"
+                "\n미실현 손익 제외 / 계좌 BTCUSDT 청산 기록 기준")
+
     def extra_command(self, cmd, parts):
         with self.lock:
+            if cmd in ("/pnl", "/pnlhistory"):
+                try:
+                    return self.pnl_report(cmd == "/pnlhistory")
+                except Exception as exc:
+                    self.alert("pnl", "손익 조회 실패. 기존 기록 유지.", exc)
+                    return "손익 조회 실패: 최신 합계를 확인할 수 없습니다. 잠시 후 재시도하세요."
             settings = {"/sl": ("sl_pct", "% ROI", 0.1, 90, False),
                         "/tp": ("tp_pct", "% ROI", 0.1, 900, False),
                         "/window": ("window_seconds", "초", 1, 86400, True),
@@ -465,7 +525,7 @@ class Bot:
                     self.clear_auto()
                 return f"{cmd}: {self.state[key]} {unit} 저장 완료. " + ("신규 포지션부터 적용 (기존 보호 주문 유지)." if cmd in ("/sl", "/tp") else "정상 전략 감시 데이터 및 후보 초기화. 테스트 전략은 유지.")
             if cmd in ("/leverage", "/limit"):
-                return "V8.0 고정: 증거금 50%, 레버리지 10배"
+                return "V8.1 고정: 증거금 50%, 레버리지 10배"
             if cmd == "/available":
                 available = self.available_usdt()
                 return f"USDT sizing estimate: {available}\nMargin budget (50%): {available * Decimal('0.50')}"
@@ -529,7 +589,7 @@ class Bot:
                     return "정지 및 관리 포지션/미확정 주문 정리 필요"
                 symbol = parts[1].upper()
                 if symbol != "BTCUSDT":
-                    return "V8.0 자동 반복은 BTCUSDT 전용"
+                    return "V8.1 자동 반복은 BTCUSDT 전용"
                 if any(dec(p.get("size") or 0)>0 for p in self.positions(symbol)) or self.open_orders(symbol):
                     return "기존 포지션/주문 존재"
                 self.state["auto_symbol"] = symbol
@@ -564,6 +624,9 @@ class Bot:
                     return "Unresolved order; /run blocked. Check exchange."
                 if not self.state.get("auto_symbol"):
                     return "먼저 /auto BTCUSDT 또는 /test BTCUSDT를 설정하세요."
+                if not self.state["running"]:
+                    self.state["pnl_start_ms"] = int(time.time() * 1000)
+                    self.state["pnl_records"] = {}
                 self.clear_auto()
                 self.state["running"] = True
                 self.feed_seen = time.monotonic()
@@ -579,10 +642,10 @@ class Bot:
 
     @staticmethod
     def help_text() -> str:
-        return ("Bybit V8.0 롱/숏 데모 봇\n/test BTCUSDT 완화 반복\n/testlong BTCUSDT 즉시 롱 1회\n/testshort BTCUSDT 즉시 숏 1회\n/auto BTCUSDT 자동 반복 설정\n"
+        return ("Bybit V8.1 롱/숏 데모 봇\n/test BTCUSDT 완화 반복\n/testlong BTCUSDT 즉시 롱 1회\n/testshort BTCUSDT 즉시 숏 1회\n/auto BTCUSDT 자동 반복 설정\n"
             "/limit     증거금 50% 고정\n"
             "/run       감시 시작\n/pause     신규 주문 감시 정지\n"
-            "/status    현재 설정 확인\n/recover 미확정 진입 확인\n/leverage (10배 고정)\n/sl 10 손절 ROI %\n/tp 10 익절 ROI %\n/window 3600 관찰 초\n/delta 300 변동폭 USDT\n/hold 180 유지 초\n/balance\n/available\n/position\n/history\n/close BTCUSDT\n/emergency 관리 대상 청산")
+            "/status    현재 설정 확인\n/recover 미확정 진입 확인\n/leverage (10배 고정)\n/sl 10 손절 ROI %\n/tp 10 익절 ROI %\n/window 3600 관찰 초\n/delta 300 변동폭 USDT\n/hold 180 유지 초\n/balance\n/available\n/position\n/history\n/pnl 누적 실현 손익\n/pnlhistory 최근 청산 손익\n/close BTCUSDT\n/emergency 관리 대상 청산")
 
     def telegram_loop(self) -> None:
         self.say("봇이 시작됐습니다. " + ("Bybit 데모 거래" if DEMO else "실거래") + " 모드입니다. /help 를 확인하세요.")

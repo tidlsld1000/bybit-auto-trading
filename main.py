@@ -29,7 +29,9 @@ STATE_PATH = ROOT / "bot-state.json"
 DEMO = True
 REST_BASE = "https://api-demo.bybit.com"
 PUBLIC_WS = "wss://stream.bybit.com/v5/public/linear"
-RECV_WINDOW = "5000"
+RECV_WINDOW = "10000"
+MAX_RETRIES = 3
+CLOCK_SYNC_INTERVAL = 300
 ENTRY_RATIO = Decimal("0.50")
 
 
@@ -40,6 +42,12 @@ def dec(value: Any) -> Decimal:
     return result
 
 
+class BybitAPIError(RuntimeError):
+    def __init__(self, code, message):
+        self.code = code
+        super().__init__(f"Bybit error {code}: {message}")
+
+
 class Bot:
     def __init__(self) -> None:
         self.token = os.environ["TELEGRAM_BOT_TOKEN"].strip()
@@ -47,6 +55,9 @@ class Bot:
         self.api_key = os.getenv("BYBIT_API_KEY", "").strip()
         self.api_secret = os.getenv("BYBIT_API_SECRET", "").strip()
         self.lock = threading.RLock()
+        self.clock_lock = threading.Lock()
+        self.clock_anchor = None
+        self.clock_synced = None
         self.state = self.load_state()
         # Always require an explicit /run after a process restart.
         self.state["running"] = False
@@ -113,13 +124,77 @@ class Bot:
             for secret in (self.token, self.api_key, self.api_secret):
                 if secret:
                     detail = detail.replace(secret, "[HIDDEN]")
-        self.say(f"⚠️ V8.3 {message}" + (f"\n원인: {detail[:500]}" if detail else "") + "\n/status 및 거래소 확인")
+        self.say(f"⚠️ V8.4 {message}" + (f"\n원인: {detail[:500]}" if detail else "") + "\n/status 및 거래소 확인")
 
-    def signed_request(self, method: str, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    def sync_clock(self, force=False):
+        # Use monotonic time so OS clock changes do not invalidate signatures.
+        with self.clock_lock:
+            if not force and self.clock_synced is not None and time.monotonic() - self.clock_synced < CLOCK_SYNC_INTERVAL:
+                return
+            start = time.monotonic()
+            response = requests.get(REST_BASE + "/v5/market/time", timeout=5)
+            end = time.monotonic()
+            response.raise_for_status()
+            body = response.json()
+            if body.get("retCode") != 0:
+                raise RuntimeError("Bybit server time unavailable")
+            if end - start > 2:
+                raise RuntimeError("Bybit clock sync RTT too high")
+            result = body.get("result") or {}
+            if result.get("timeNano"):
+                server_ms = int(result["timeNano"]) // 1000000
+            elif body.get("time"):
+                server_ms = int(body["time"])
+            else:
+                server_ms = int(result["timeSecond"]) * 1000
+            self.clock_anchor = (server_ms, (start + end) / 2)
+            self.clock_synced = end
+
+    def server_timestamp(self):
+        with self.clock_lock:
+            server_ms, anchor = self.clock_anchor
+            return int(server_ms + (time.monotonic() - anchor) * 1000) - 250
+
+    def signed_request(self, method, path, params=None):
+        # GET is safe to retry. POST is retried only after an explicit
+        # timestamp rejection; ambiguous transport failures must not replay orders.
+        force = False
+        for attempt in range(MAX_RETRIES + 1):
+            try:
+                self.sync_clock(force=force)
+            except (requests.RequestException, ValueError, KeyError, RuntimeError):
+                if attempt == MAX_RETRIES:
+                    raise
+                time.sleep(min(2 ** attempt, 4))
+                continue
+            try:
+                result = self._signed_once(method, path, params)
+                if attempt:
+                    self.monitor_event(f"API 복구 성공: {method} {path} | 재시도 {attempt}회")
+                return result
+            except BybitAPIError as exc:
+                if exc.code == 10002:
+                    force = True
+                elif method == "GET" and exc.code in (10000, 10006, 10016):
+                    force = False
+                else:
+                    raise
+                if attempt == MAX_RETRIES:
+                    raise
+                self.monitor_event(f"API 재시도: {method} {path} | 오류 {exc.code}")
+            except (requests.ConnectionError, requests.Timeout, requests.HTTPError, ValueError) as exc:
+                if method != "GET" or attempt == MAX_RETRIES:
+                    raise
+                if isinstance(exc, requests.HTTPError) and (exc.response is None or exc.response.status_code not in (429, 500, 502, 503, 504)):
+                    raise
+                force = False
+            time.sleep(min(2 ** attempt, 4))
+
+    def _signed_once(self, method: str, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         if not self.api_key or not self.api_secret:
             raise RuntimeError("Bybit API key/secret are missing. Add demo credentials to .env.")
         params = params or {}
-        timestamp = str(int(time.time() * 1000))
+        timestamp = str(self.server_timestamp())
         if method == "GET":
             query = urlencode(sorted((k, str(v)) for k, v in params.items()))
             payload = query
@@ -141,7 +216,7 @@ class Bot:
         resp.raise_for_status()
         data = resp.json()
         if data.get("retCode") != 0:
-            raise RuntimeError(f"Bybit error {data.get('retCode')}: {data.get('retMsg')}")
+            raise BybitAPIError(data.get("retCode"), data.get("retMsg"))
         return data["result"]
 
     def get_instrument(self, symbol: str) -> dict[str, Any]:
@@ -163,7 +238,7 @@ class Bot:
     def available_usdt(self) -> Decimal:
         info = self.signed_request("GET", "/v5/account/info")
         if info.get("marginMode") != "ISOLATED_MARGIN":
-            raise RuntimeError("V8.3 requires verified isolated margin mode")
+            raise RuntimeError("V8.4 requires verified isolated margin mode")
         accounts = self.signed_request("GET", "/v5/account/wallet-balance", {"accountType": "UNIFIED", "coin": "USDT"})["list"]
         if len(accounts) != 1:
             raise RuntimeError("Unexpected account response")
@@ -319,7 +394,7 @@ class Bot:
             symbol = self.state.get('auto_symbol') or 'BTCUSDT'
             prices = [p for t,p in self.samples if now-t <= window]
             price = self.last_prices.get(symbol)
-            lines = [f"V8.3 {symbol} 감시 (KST)", self.status(),
+            lines = [f"V8.4 {symbol} 감시 (KST)", self.status(),
                      f"최근 수신 가격: {price}", f"관찰 표본: {len(prices)} / 최대 {window}초",
                      f"마지막 감시 틱 경과: {now-self.last_tick:.1f}초" if self.last_tick is not None else "감시 틱 없음"]
             if prices:
@@ -593,7 +668,7 @@ class Bot:
                     self.clear_auto()
                 return f"{cmd}: {self.state[key]} {unit} 저장 완료. " + ("신규 포지션부터 적용 (기존 보호 주문 유지)." if cmd in ("/sl", "/tp") else "정상 전략 감시 데이터 및 후보 초기화. 테스트 전략은 유지.")
             if cmd in ("/leverage", "/limit"):
-                return "V8.3 고정: 증거금 50%, 레버리지 10배"
+                return "V8.4 고정: 증거금 50%, 레버리지 10배"
             if cmd == "/available":
                 available = self.available_usdt()
                 return f"USDT sizing estimate: {available}\nMargin budget (50%): {available * ENTRY_RATIO}"
@@ -657,7 +732,7 @@ class Bot:
                     return "정지 및 관리 포지션/미확정 주문 정리 필요"
                 symbol = parts[1].upper()
                 if symbol != "BTCUSDT":
-                    return "V8.3 자동 반복은 BTCUSDT 전용"
+                    return "V8.4 자동 반복은 BTCUSDT 전용"
                 if any(dec(p.get("size") or 0)>0 for p in self.positions(symbol)) or self.open_orders(symbol):
                     return "기존 포지션/주문 존재"
                 self.state["auto_symbol"] = symbol
@@ -712,13 +787,13 @@ class Bot:
 
     @staticmethod
     def help_text() -> str:
-        return ("Bybit V8.3 롱/숏 데모 봇\n/test BTCUSDT 완화 반복\n/testlong BTCUSDT 즉시 롱 1회\n/testshort BTCUSDT 즉시 숏 1회\n/auto BTCUSDT 자동 반복 설정\n"
+        return ("Bybit V8.4 롱/숏 데모 봇\n/test BTCUSDT 완화 반복\n/testlong BTCUSDT 즉시 롱 1회\n/testshort BTCUSDT 즉시 숏 1회\n/auto BTCUSDT 자동 반복 설정\n"
             "/limit     증거금 50% 고정\n"
             "/run       감시 시작\n/pause     신규 주문 감시 정지\n"
             "/monitor   감시 가격/후보/유지 시간\n/status    현재 설정 확인\n/recover 미확정 진입 확인\n/leverage (10배 고정)\n/sl 10 손절 ROI %\n/tp 10 익절 ROI %\n/window 3600 관찰 초\n/delta 300 변동폭 USDT\n/hold 180 유지 초\n/balance\n/available\n/position\n/history\n/pnl 누적 실현 손익\n/pnlhistory 최근 청산 손익\n/close BTCUSDT\n/emergency 관리 대상 청산")
 
     def telegram_loop(self) -> None:
-        self.say("V8.3 봇이 시작됐습니다. " + ("Bybit 데모 거래" if DEMO else "실거래") + " 모드입니다. /help 를 확인하세요.")
+        self.say("V8.4 봇이 시작됐습니다. " + ("Bybit 데모 거래" if DEMO else "실거래") + " 모드입니다. /help 를 확인하세요.")
         while True:
             try:
                 updates = self.telegram("getUpdates", {"offset": self.last_update_id + 1, "timeout": 20, "allowed_updates": ["message"]})

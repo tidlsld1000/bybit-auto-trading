@@ -72,6 +72,8 @@ class Bot:
         self.monitor_last = "없음"
         self.monitor_conflict = False
         self.samples = []
+        self.history_ready = False
+        self.history_error = None
         self.candidate = None
         self.last_tick = None
         self.feed_seen = time.monotonic()
@@ -124,7 +126,7 @@ class Bot:
             for secret in (self.token, self.api_key, self.api_secret):
                 if secret:
                     detail = detail.replace(secret, "[HIDDEN]")
-        self.say(f"⚠️ V8.5 {message}" + (f"\n원인: {detail[:500]}" if detail else "") + "\n/status 및 거래소 확인")
+        self.say(f"⚠️ V8.6 {message}" + (f"\n원인: {detail[:500]}" if detail else "") + "\n/status 및 거래소 확인")
 
     def sync_clock(self, force=False):
         # Use monotonic time so OS clock changes do not invalidate signatures.
@@ -238,7 +240,7 @@ class Bot:
     def available_usdt(self) -> Decimal:
         info = self.signed_request("GET", "/v5/account/info")
         if info.get("marginMode") != "ISOLATED_MARGIN":
-            raise RuntimeError("V8.5 requires verified isolated margin mode")
+            raise RuntimeError("V8.6 requires verified isolated margin mode")
         accounts = self.signed_request("GET", "/v5/account/wallet-balance", {"accountType": "UNIFIED", "coin": "USDT"})["list"]
         if len(accounts) != 1:
             raise RuntimeError("Unexpected account response")
@@ -394,8 +396,8 @@ class Bot:
             symbol = self.state.get('auto_symbol') or 'BTCUSDT'
             prices = [p for t,p in self.samples if now-t <= window]
             price = self.last_prices.get(symbol)
-            lines = [f"V8.5 {symbol} 감시 (KST)", self.status(),
-                     f"최근 수신 가격: {price}", f"관찰 표본: {len(prices)} / 최대 {window}초",
+            lines = [f"V8.6 {symbol} 감시 (KST)", self.status(),
+                     f"과거 가격: {'조회 완료 (1분봉, 경계 최대 약 1분 오차)' if self.history_ready else '조회 대기 / 신규 진입 차단'}", f"최근 수신 가격: {price}", f"관찰 표본: {len(prices)} / 최대 {window}초",
                      f"마지막 감시 틱 경과: {now-self.last_tick:.1f}초" if self.last_tick is not None else "감시 틱 없음"]
             if prices:
                 low, high = min(prices), max(prices)
@@ -415,9 +417,49 @@ class Bot:
         if self.candidate:
             self.monitor_event(f"후보 종료: {self.candidate[0]} | {reason}")
         self.samples.clear()
+        self.history_ready = False
+        self.history_error = None
         self.candidate = None
         self.last_tick = None
         self.monitor_conflict = False
+
+    def seed_history(self, symbol):
+        # Use public linear market candles, matching the public ticker feed.
+        self.sync_clock()
+        end = self.server_timestamp() + 250
+        window = int(self.state['window_seconds'])
+        first = ((end - window * 1000) // 60000) * 60000
+        last = (end // 60000) * 60000
+        rows = {}
+        cursor = last
+        while cursor >= first:
+            response = requests.get("https://api.bybit.com/v5/market/kline", params={
+                "category": "linear", "symbol": symbol, "interval": "1",
+                "start": first, "end": cursor + 59999, "limit": 1000}, timeout=5)
+            response.raise_for_status()
+            body = response.json()
+            if body.get("retCode") != 0:
+                raise RuntimeError("Kline query failed")
+            batch = body['result']['list']
+            if not batch:
+                raise RuntimeError("Kline history empty")
+            for row in batch:
+                stamp = int(row[0])
+                if first <= stamp <= last:
+                    low, high = dec(row[3]), dec(row[2])
+                    if not 0 < low <= high:
+                        raise RuntimeError("Invalid candle range")
+                    rows[stamp] = (low, high)
+            cursor = min(int(row[0]) for row in batch) - 60000
+        if set(rows) != set(range(first, last + 1, 60000)):
+            raise RuntimeError("Incomplete Kline history")
+        anchor = time.monotonic()
+        # Expire a historical candle when its end leaves the rolling window.
+        self.samples = [(anchor + (min(stamp + 60000, end)-end)/1000, price)
+                        for stamp, pair in sorted(rows.items()) for price in pair]
+        self.history_ready = True
+        self.history_error = None
+        self.monitor_event(f"과거 가격 조회 완료: {len(rows)}개 1분봉")
 
     def auto_tick(self, symbol, price, now):
         if self.state.get("pending") or self.state["managed"]:
@@ -425,6 +467,8 @@ class Bot:
             return
         if self.last_tick is not None and now - self.last_tick > 5:
             self.clear_auto("가격 수신 간격 5초 초과")
+        if not self.history_ready:
+            return
         self.last_tick = now
         self.samples = [(t,p) for t,p in self.samples if now-t <= (60 if self.test_mode else self.state['window_seconds'])]
         if self.candidate:
@@ -465,6 +509,13 @@ class Bot:
                         self.feed_warned = True
                         self.clear_auto("30초 이상 가격 수신 없음")
                         self.alert("feed", f"{symbol}: 30초 이상 가격 수신 없음. 재연결 대기.")
+                if (self.state["running"] and symbol and not self.state.get("pending")
+                        and not self.state["managed"] and not self.history_ready):
+                    try:
+                        self.seed_history(symbol)
+                    except Exception as exc:
+                        self.history_error = str(exc)
+                        self.alert("history", "과거 가격 조회 실패: 신규 진입 차단, 재시도 대기", exc)
                 if not symbol or self.state.get("pending"):
                     continue
                 record = self.state["managed"].get(symbol)
@@ -668,7 +719,7 @@ class Bot:
                     self.clear_auto()
                 return f"{cmd}: {self.state[key]} {unit} 저장 완료. " + ("신규 포지션부터 적용 (기존 보호 주문 유지)." if cmd in ("/sl", "/tp") else "정상 전략 감시 데이터 및 후보 초기화. 테스트 전략은 유지.")
             if cmd in ("/leverage", "/limit"):
-                return "V8.5 고정: 증거금 50%, 레버리지 10배"
+                return "V8.6 고정: 증거금 50%, 레버리지 10배"
             if cmd == "/available":
                 available = self.available_usdt()
                 return f"USDT sizing estimate: {available}\nMargin budget (50%): {available * ENTRY_RATIO}"
@@ -763,7 +814,7 @@ class Bot:
                 self.feed_seen = time.monotonic()
                 self.feed_warned = False
                 self.save()
-            return "가격 감시를 시작했습니다. 조건은 지정 가격 이상(롱) 또는 이하(숏)로 설정한 초 동안 유지되어야 발동합니다."
+            return "과거 가격 조회 후 감시를 시작합니다. 조회 완료 전 신규 진입은 차단됩니다. /monitor 확인"
         if cmd == "/pause":
             with self.lock:
                 self.state["running"] = False
@@ -773,13 +824,13 @@ class Bot:
 
     @staticmethod
     def help_text() -> str:
-        return ("Bybit V8.5 롱/숏 데모 봇\n/testlong BTCUSDT 즉시 롱 1회\n/testshort BTCUSDT 즉시 숏 1회\n"
+        return ("Bybit V8.6 롱/숏 데모 봇\n/testlong BTCUSDT 즉시 롱 1회\n/testshort BTCUSDT 즉시 숏 1회\n"
             "/limit     증거금 50% 고정\n"
             "/run       BTCUSDT 정상 자동 반복 시작\n/pause     신규 주문 감시 정지\n"
             "/monitor   감시 가격/후보/유지 시간\n/status    현재 설정 확인\n/recover 미확정 진입 확인\n/leverage (10배 고정)\n/sl 10 손절 ROI %\n/tp 10 익절 ROI %\n/window 3600 관찰 초\n/delta 300 변동폭 USDT\n/hold 180 유지 초\n/balance\n/available\n/position\n/history\n/pnl 누적 실현 손익\n/pnlhistory 최근 청산 손익\n/close BTCUSDT\n/emergency 관리 대상 청산")
 
     def telegram_loop(self) -> None:
-        self.say("V8.5 봇이 시작됐습니다. " + ("Bybit 데모 거래" if DEMO else "실거래") + " 모드입니다. /help 를 확인하세요.")
+        self.say("V8.6 봇이 시작됐습니다. " + ("Bybit 데모 거래" if DEMO else "실거래") + " 모드입니다. /help 를 확인하세요.")
         while True:
             try:
                 updates = self.telegram("getUpdates", {"offset": self.last_update_id + 1, "timeout": 20, "allowed_updates": ["message"]})

@@ -47,17 +47,21 @@ class Bot:
         self.state = self.load_state()
         # Always require an explicit /run after a process restart.
         self.state["running"] = False
-        self.state["sl_pct"] = "10"
-        self.state["tp_pct"] = "10"
+        for key, default in {"sl_pct":"10", "tp_pct":"10", "window_seconds":3600, "delta_usdt":"300", "hold_seconds":180}.items():
+            self.state.setdefault(key, default)
         self.state.setdefault("auto_symbol", "")
+        self.state.pop("watches", None)
+        self.state.pop("limit_usdt", None)
         self.test_mode = False
         self.samples = []
         self.candidate = None
         self.last_tick = None
+        self.feed_seen = time.monotonic()
+        self.feed_warned = False
+        self.alert_times = {}
         self.state.setdefault("managed", {})
         self.save()
         self.last_prices: dict[str, Decimal] = {}
-        self.hold_started: dict[str, float] = {}
         self.last_update_id = 0
         self.ws: websocket.WebSocketApp | None = None
 
@@ -67,7 +71,7 @@ class Bot:
                 return json.loads(STATE_PATH.read_text(encoding="utf-8"))
             except (json.JSONDecodeError, OSError) as exc:
                 raise RuntimeError("State file unreadable; trading blocked") from exc
-        return {"running": False, "limit_usdt": "10", "hold_seconds": 10, "watches": {}}
+        return {"running": False}
 
     def save(self) -> None:
         tmp = STATE_PATH.with_suffix(".tmp")
@@ -87,6 +91,22 @@ class Bot:
             self.telegram("sendMessage", {"chat_id": self.allowed_user, "text": text})
         except Exception as exc:
             print("Telegram send error")
+
+    def alert(self, key, message, exc=None):
+        now = time.monotonic()
+        if now - self.alert_times.get(key, -1e9) < 60:
+            return
+        self.alert_times[key] = now
+        detail = ""
+        if exc is not None:
+            # Only expose controlled error messages; HTTP exceptions can contain credentials.
+            detail = type(exc).__name__
+            if isinstance(exc, RuntimeError):
+                detail += ": " + str(exc)
+            for secret in (self.token, self.api_key, self.api_secret):
+                if secret:
+                    detail = detail.replace(secret, "[HIDDEN]")
+        self.say(f"⚠️ V8.0 {message}" + (f"\n원인: {detail[:500]}" if detail else "") + "\n/status 및 거래소 확인")
 
     def signed_request(self, method: str, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         if not self.api_key or not self.api_secret:
@@ -136,7 +156,7 @@ class Bot:
     def available_usdt(self) -> Decimal:
         info = self.signed_request("GET", "/v5/account/info")
         if info.get("marginMode") != "ISOLATED_MARGIN":
-            raise RuntimeError("V7.5 requires verified isolated margin mode")
+            raise RuntimeError("V8.0 requires verified isolated margin mode")
         accounts = self.signed_request("GET", "/v5/account/wallet-balance", {"accountType": "UNIFIED", "coin": "USDT"})["list"]
         if len(accounts) != 1:
             raise RuntimeError("Unexpected account response")
@@ -187,8 +207,8 @@ class Bot:
                 if not rows or any(dec(p.get("leverage") or 0) != 10 for p in rows):
                     raise RuntimeError("Cannot verify 10x leverage")
                 available = self.available_usdt()
-                print(f"USDT sizing estimate: {available}; margin budget: {available * Decimal('0.30')}")
-                qty = (available * Decimal("0.30") * 10 / price / step).to_integral_value(rounding=ROUND_DOWN) * step
+                print(f"USDT sizing estimate: {available}; margin budget: {available * Decimal('0.50')}")
+                qty = (available * Decimal("0.50") * 10 / price / step).to_integral_value(rounding=ROUND_DOWN) * step
                 if qty <= 0 or qty > dec(lot["maxMktOrderQty"]):
                     raise RuntimeError("Invalid market order quantity")
                 if qty < dec(lot["minOrderQty"]) or qty * price < dec(lot.get("minNotionalValue") or 0):
@@ -206,7 +226,7 @@ class Bot:
                 self.state["running"] = False
                 self.save()
             print("ENTRY ERROR:", type(exc).__name__, str(exc))
-            self.say(f"{symbol}: entry blocked or uncertain: {type(exc).__name__}. Check /status and exchange.")
+            self.alert("entry", f"{symbol}: 진입/재진입 실패. 자동매매 정지.", exc)
 
     def reconcile(self, symbol, link):
         for _ in range(15):
@@ -251,7 +271,7 @@ class Bot:
                         raise
                     self.say(f"{symbol} fill: {filled} @ {entry}; SL {stop}; TP {target or 'off'}")
                 else:
-                    self.say(f"{symbol}: terminal order, no fill")
+                    self.alert("no_fill", f"{symbol}: 주문 미체결 ({order.get('orderStatus')}). 새 조건 감시.")
                 with self.lock:
                     self.state["pending"].pop(symbol, None)
                     self.save()
@@ -271,19 +291,19 @@ class Bot:
         if self.last_tick is not None and now - self.last_tick > 5:
             self.clear_auto()
         self.last_tick = now
-        self.samples = [(t,p) for t,p in self.samples if now-t <= (60 if self.test_mode else 1800)]
+        self.samples = [(t,p) for t,p in self.samples if now-t <= (60 if self.test_mode else self.state['window_seconds'])]
         if self.candidate:
             side, level, started = self.candidate
             if (price < level if side == "Buy" else price > level):
                 self.candidate = None
-            elif now-started >= (3 if self.test_mode else 300):
+            elif now-started >= (3 if self.test_mode else self.state['hold_seconds']):
                 self.clear_auto()
                 self.place_entry(symbol, price, side)
                 return
         if not self.candidate and self.samples:
             low = min(p for _,p in self.samples)
             high = max(p for _,p in self.samples)
-            move = Decimal(1 if self.test_mode else 500)
+            move = Decimal(1 if self.test_mode else self.state['delta_usdt'])
             up, down = price-low >= move, high-price >= move
             if up and not down:
                 self.candidate = ("Buy", low+move, now)
@@ -296,6 +316,11 @@ class Bot:
             time.sleep(5)
             with self.lock:
                 symbol = self.state.get("auto_symbol")
+                if self.state["running"] and symbol and not self.state.get("pending") and not self.state["managed"]:
+                    if time.monotonic() - self.feed_seen > 30 and not self.feed_warned:
+                        self.feed_warned = True
+                        self.clear_auto()
+                        self.alert("feed", f"{symbol}: 30초 이상 가격 수신 없음. 재연결 대기.")
                 if not symbol or self.state.get("pending"):
                     continue
                 record = self.state["managed"].get(symbol)
@@ -307,11 +332,12 @@ class Bot:
                         self.state["managed"].pop(symbol, None)
                         self.clear_auto()
                         self.save()
-                        self.say(f"{symbol}: 청산 확인, 새 가격 감시 시작")
-                except Exception:
+                        self.feed_seen = time.monotonic()
+                        self.say(f"{symbol}: 청산 확인, " + ("새 가격 감시 시작" if self.state["running"] else "자동매매 정지 상태"))
+                except Exception as exc:
                     self.state["running"] = False
                     self.save()
-                    self.say("청산 확인 실패: 자동매매 정지")
+                    self.alert("close_check", "청산 확인 실패: 자동매매 정지", exc)
 
     def on_message(self, _ws: websocket.WebSocketApp, raw: str) -> None:
         try:
@@ -327,39 +353,30 @@ class Bot:
             price = dec(price_value)
             self.last_prices[symbol] = price
             now = time.monotonic()
-            to_buy: list[tuple[str, str]] = []
             with self.lock:
                 if not self.state["running"]:
                     return
                 if self.state.get("auto_symbol"):
                     if symbol == self.state["auto_symbol"]:
+                        self.feed_seen = now
+                        if self.feed_warned:
+                            self.feed_warned = False
+                            self.say(f"{symbol}: 가격 수신 복구, 감시 재개")
                         self.auto_tick(symbol, price, now)
                     return
-                for name, rule in self.state["watches"].items():
-                    if name != symbol or rule.get("fired"):
-                        continue
-                    short = rule.get("side", "Buy") == "Sell"
-                    trigger = dec(rule["base_price"]) * (1 + (-1 if short else 1) * dec(rule["rise_pct"]) / 100)
-                    if (price <= trigger if short else price >= trigger):
-                        started = self.hold_started.setdefault(symbol, now)
-                        if now - started >= int(rule.get("hold_seconds", self.state["hold_seconds"])):
-                            rule["fired"] = True
-                            self.save()
-                            to_buy.append((symbol, rule.get("side", "Buy")))
-                    else:
-                        self.hold_started.pop(symbol, None)
-            for name, side in to_buy:
-                with self.lock:
-                    rule = self.state["watches"].get(name, {})
-                    if not rule.get("fired") or rule.get("side", "Buy") != side:
-                        continue
-                    self.place_entry(name, price, side)
         except Exception as exc:
-            print(f"Price processing error: {exc}")
+            with self.lock:
+                if self.state["running"]:
+                    self.state["running"] = False
+                    self.clear_auto()
+                    try:
+                        self.save()
+                    finally:
+                        self.alert("price_error", "가격 감시 처리 실패: 자동매매 정지", exc)
 
     def on_open(self, ws: websocket.WebSocketApp) -> None:
         with self.lock:
-            symbols = list(set(self.state["watches"]) | ({self.state["auto_symbol"]} if self.state.get("auto_symbol") else set()))
+            symbols = [self.state["auto_symbol"]] if self.state.get("auto_symbol") else []
         if symbols:
             ws.send(json.dumps({"op": "subscribe", "args": [f"tickers.{s}" for s in symbols]}))
         ws.send(json.dumps({"op": "ping"}))
@@ -367,8 +384,9 @@ class Bot:
     def on_close(self, *_args: Any) -> None:
         # Time spent offline must not count toward the continuous hold requirement.
         with self.lock:
-            self.hold_started.clear()
             self.clear_auto()
+            if self.state["running"]:
+                self.alert("ws", "가격 연결 끊김: 자동 재연결 시도")
         print("WebSocket disconnected; reconnecting")
 
     def ws_loop(self) -> None:
@@ -379,38 +397,14 @@ class Bot:
                     on_close=self.on_close)
                 self.ws.run_forever(ping_interval=20, ping_timeout=10)
             except Exception as exc:
-                print(f"WebSocket loop error: {exc}")
+                if self.state["running"]:
+                    self.alert("ws", "가격 연결 오류: 자동 재연결 시도", exc)
             time.sleep(3)
-
-    def add_watch(self, symbol: str, base: str, pct: str, hold: str, side: str = "Buy") -> str:
-        symbol = symbol.upper()
-        if symbol != "BTCUSDT":
-            raise RuntimeError("BTCUSDT only")
-        instrument = self.get_instrument(symbol)
-        if instrument.get("status") != "Trading":
-            raise RuntimeError("해당 계약이 현재 거래 가능 상태가 아닙니다.")
-        with self.lock:
-            if self.state.get("pending"):
-                raise RuntimeError("Unresolved order; watch changes blocked")
-            self.hold_started.pop(symbol, None)
-            old = list(self.state["watches"])
-            self.state["watches"][symbol] = {"base_price": str(dec(base)), "rise_pct": str(dec(pct)), "hold_seconds": int(hold), "fired": False, "side": side}
-            self.save()
-        if self.ws and self.ws.sock and self.ws.sock.connected:
-            if symbol not in old:
-                self.ws.send(json.dumps({"op": "subscribe", "args": [f"tickers.{symbol}"]}))
-        trigger = dec(base) * (1 + (1 if side == "Buy" else -1) * dec(pct) / 100)
-        return f"감시 설정 완료: {symbol}\n기준가 {base}, 변동률 {pct}%, 감시가격 {trigger}\n유지 {hold}초 후 {side} 진입, 증거금 잔액 30%"
 
     def status(self) -> str:
         with self.lock:
             lines = [f"Pending: {self.state.get('pending', {})}", f"상태: {'실행 중' if self.state['running'] else '정지'} | {'데모' if DEMO else '실거래'}",
-                     f"증거금: 잔액 30% | 10배 | 기본 유지시간: {self.state['hold_seconds']}초", f"SL {self.state['sl_pct']}% | TP {self.state['tp_pct']}%"]
-            for symbol, rule in self.state["watches"].items():
-                side = rule.get('side', 'Buy')
-                trigger = dec(rule['base_price']) * (1 + (1 if side == 'Buy' else -1) * dec(rule['rise_pct']) / 100)
-                price = self.last_prices.get(symbol, Decimal(0))
-                lines.append(f"{symbol} {side}: 기준 {rule['base_price']} {'+' if side == 'Buy' else '-'}{rule['rise_pct']}% → {trigger} | 현재 {price or '연결 대기'} | {'발동 완료' if rule['fired'] else '감시 중'}")
+                     f"증거금: 잔액 50% | 10배", f"SL {self.state['sl_pct']}% | TP {self.state['tp_pct']}%"]
             return "\n".join(lines)
 
     def close_managed(self, symbol):
@@ -442,11 +436,39 @@ class Bot:
 
     def extra_command(self, cmd, parts):
         with self.lock:
-            if cmd in ("/sl", "/tp", "/leverage", "/limit"):
-                return "V7.5 고정: 증거금 30%, 레버리지 10배, SL/TP ROI 10%"
+            settings = {"/sl": ("sl_pct", "% ROI", 0.1, 90, False),
+                        "/tp": ("tp_pct", "% ROI", 0.1, 900, False),
+                        "/window": ("window_seconds", "초", 1, 86400, True),
+                        "/delta": ("delta_usdt", "USDT", 0.01, 1000000, False),
+                        "/hold": ("hold_seconds", "초", 1, 86400, True)}
+            if cmd in settings:
+                key, unit, lo, hi, integer = settings[cmd]
+                if len(parts) == 1:
+                    return f"{cmd}: {self.state[key]} {unit} (정상 전략 기준)"
+                if len(parts) != 2:
+                    return f"사용법: {cmd} 숫자"
+                if self.state.get("pending"):
+                    return "미확정 주문 존재: /recover 및 거래소 확인 후 변경하세요."
+                try:
+                    if len(parts[1]) > 24:
+                        raise ValueError()
+                    value = dec(parts[1])
+                    if value.as_tuple().exponent < -8:
+                        raise ValueError()
+                    if not dec(lo) <= value <= dec(hi) or (integer and value != value.to_integral_value()):
+                        raise ValueError()
+                except (ValueError, ArithmeticError):
+                    return f"허용 범위: {lo}~{hi} {unit}" + (" (정수)" if integer else "")
+                self.state[key] = int(value) if integer else format(value, "f")
+                self.save()
+                if cmd in ("/window", "/delta", "/hold"):
+                    self.clear_auto()
+                return f"{cmd}: {self.state[key]} {unit} 저장 완료. " + ("신규 포지션부터 적용 (기존 보호 주문 유지)." if cmd in ("/sl", "/tp") else "정상 전략 감시 데이터 및 후보 초기화. 테스트 전략은 유지.")
+            if cmd in ("/leverage", "/limit"):
+                return "V8.0 고정: 증거금 50%, 레버리지 10배"
             if cmd == "/available":
                 available = self.available_usdt()
-                return f"USDT sizing estimate: {available}\nMargin budget (30%): {available * Decimal('0.30')}"
+                return f"USDT sizing estimate: {available}\nMargin budget (50%): {available * Decimal('0.50')}"
             if cmd == "/balance":
                 rows = self.signed_request("GET", "/v5/account/wallet-balance", {"accountType":"UNIFIED", "coin":"USDT"})["list"]
                 return "\n".join(f"계좌 총 자산(USD): {r.get('totalEquity')}\nUSDT 지갑: " + str(next((c.get('walletBalance') for c in r.get('coin',[]) if c.get('coin')=='USDT'), 'N/A')) for r in rows) or "잔액 없음"
@@ -458,7 +480,6 @@ class Bot:
                 return ("\n".join(f"{p.get('symbol')} {p.get('side')} {p.get('cumExecQty')} @ {p.get('avgPrice')} {p.get('orderStatus')} {p.get('stopOrderType')}" for p in rows) or "주문 내역 없음")[:3900]
             if cmd in ("/close", "/emergency"):
                 self.state["running"] = False
-                self.hold_started.clear()
                 self.save()
                 if cmd == "/close" and len(parts) != 2:
                     return "정지 완료. /close BTCUSDT 형식 사용"
@@ -477,8 +498,6 @@ class Bot:
         if not parts:
             return self.help_text()
         cmd = parts[0].split("@", 1)[0].lower()
-        if cmd == "/tp":
-            return "V7.5 익절 ROI +10% 고정"
         if cmd in ("/testlong", "/testshort") and len(parts) == 2:
             with self.lock:
                 if not DEMO or parts[1].upper() != "BTCUSDT":
@@ -495,9 +514,6 @@ class Bot:
                 price = dec(body["result"]["list"][0]["lastPrice"])
                 if price <= 0:
                     raise RuntimeError("Invalid price")
-                self.state["limit_usdt"] = "100"
-                self.state["tp_pct"] = "10"
-                self.state["sl_pct"] = "10"
                 self.clear_auto()
                 self.state["running"] = True
                 self.save()
@@ -513,23 +529,19 @@ class Bot:
                     return "정지 및 관리 포지션/미확정 주문 정리 필요"
                 symbol = parts[1].upper()
                 if symbol != "BTCUSDT":
-                    return "V7.5 자동 반복은 BTCUSDT 전용"
+                    return "V8.0 자동 반복은 BTCUSDT 전용"
                 if any(dec(p.get("size") or 0)>0 for p in self.positions(symbol)) or self.open_orders(symbol):
                     return "기존 포지션/주문 존재"
                 self.state["auto_symbol"] = symbol
                 self.test_mode = cmd == "/test"
-                if self.test_mode:
-                    self.state["limit_usdt"] = "100"
-                    self.state["sl_pct"] = "10"
-                self.state["tp_pct"] = "10"
                 self.clear_auto()
                 self.save()
                 if self.ws and self.ws.sock and self.ws.sock.connected:
                     self.ws.send(json.dumps({"op":"subscribe","args":[f"tickers.{symbol}"]}))
-                return "테스트 반복: 60초 / 1 USDT / 3초 / 잔액 30%" if self.test_mode else "자동 반복 설정: 1800초 / 500 USDT / 300초 / TP 10%"
+                return "테스트 반복: 60초 / 1 USDT / 3초 / 잔액 50%" if self.test_mode else f"자동 반복 설정: {self.state['window_seconds']}초 / {self.state['delta_usdt']} USDT / {self.state['hold_seconds']}초 / TP {self.state['tp_pct']}% / SL {self.state['sl_pct']}%"
         if cmd == "/status":
             with self.lock:
-                return self.status() + f"\n모드: {'완화 테스트' if self.test_mode else '정상 전략'} | 자동 반복: {self.state.get('auto_symbol') or 'OFF'} | 관찰: {60 if self.test_mode else 1800}초 | 변동폭: {1 if self.test_mode else 500} USDT | 조건 유지: {3 if self.test_mode else 300}초 | 후보: {self.candidate} | 관리: {self.state['managed']}"
+                return self.status() + f"\n모드: {'완화 테스트' if self.test_mode else '정상 전략'} | 자동 반복: {self.state.get('auto_symbol') or 'OFF'} | 관찰: {60 if self.test_mode else self.state['window_seconds']}초 | 변동폭: {1 if self.test_mode else self.state['delta_usdt']} USDT | 조건 유지: {3 if self.test_mode else self.state['hold_seconds']}초 | 후보: {self.candidate} | 관리: {self.state['managed']}"
         extra = self.extra_command(cmd, parts)
         if extra is not None:
             return extra
@@ -546,64 +558,31 @@ class Bot:
             return "Recovery check finished; see /status."
         if cmd == "/status":
             return self.status()
-        if cmd == "/limit" and len(parts) == 2:
-            amount = dec(parts[1])
-            if amount <= 0 or amount > 1000000:
-                return "주문 한도는 0보다 크고 1,000,000 USDT 이하여야 합니다. 처음에는 /limit 10 을 권장합니다."
-            with self.lock:
-                if self.test_mode and amount > 100:
-                    return "테스트 한도 최대 100 USDT"
-                self.state["limit_usdt"] = str(amount)
-                self.save()
-            return f"주문 한도를 {amount} USDT로 변경했습니다."
-        if cmd == "/watch" and len(parts) == 8 and parts[2].lower() == "base" and parts[4].lower() in {"rise", "fall"} and parts[6].lower() == "hold":
-            base, pct, hold = dec(parts[3]), dec(parts[5].rstrip("%")), parts[7].lower().removesuffix("s")
-            if not base.is_finite() or not pct.is_finite() or base <= 0 or pct <= 0 or (parts[4].lower() == "fall" and pct >= 100) or not hold.isdigit() or not 1 <= int(hold) <= 3600:
-                return "기준가와 상승률은 양수, 유지시간은 1~3600초여야 합니다."
-            return self.add_watch(parts[1], str(base), str(pct), hold, "Buy" if parts[4].lower() == "rise" else "Sell")
-        if cmd == "/remove" and len(parts) == 2:
-            symbol = parts[1].upper()
-            with self.lock:
-                self.state["watches"].pop(symbol, None)
-                self.hold_started.pop(symbol, None)
-                self.save()
-            return f"{symbol} 감시를 제거했습니다."
         if cmd == "/run":
             with self.lock:
                 if self.state.get("pending") or any(r.get("close_link") for r in self.state["managed"].values()):
                     return "Unresolved order; /run blocked. Check exchange."
-                if not self.state["watches"] and not self.state.get("auto_symbol"):
-                    return "먼저 /watch 명령으로 감시 조건을 추가하세요."
+                if not self.state.get("auto_symbol"):
+                    return "먼저 /auto BTCUSDT 또는 /test BTCUSDT를 설정하세요."
                 self.clear_auto()
                 self.state["running"] = True
+                self.feed_seen = time.monotonic()
+                self.feed_warned = False
                 self.save()
             return "가격 감시를 시작했습니다. 조건은 지정 가격 이상(롱) 또는 이하(숏)로 설정한 초 동안 유지되어야 발동합니다."
         if cmd == "/pause":
             with self.lock:
                 self.state["running"] = False
-                self.hold_started.clear()
                 self.save()
             return "신규 주문 감시를 일시 정지했습니다. 이미 제출된 거래소 주문이나 포지션은 자동 취소/청산되지 않습니다."
-        if cmd == "/reset" and len(parts) == 2:
-            symbol = parts[1].upper()
-            with self.lock:
-                if self.state.get("pending"):
-                    return "Unresolved order; reset blocked."
-                if symbol not in self.state["watches"]:
-                    return "등록된 감시 종목이 아닙니다."
-                self.state["watches"][symbol]["fired"] = False
-                self.hold_started.pop(symbol, None)
-                self.save()
-            return f"{symbol} 조건을 다시 발동할 수 있게 초기화했습니다."
         return self.help_text()
 
     @staticmethod
     def help_text() -> str:
-        return ("Bybit V7.5 롱/숏 데모 봇\n/test BTCUSDT 완화 반복\n/testlong BTCUSDT 즉시 롱 1회\n/testshort BTCUSDT 즉시 숏 1회\n/auto BTCUSDT 자동 반복 설정\n"
-            "/watch BTCUSDT base 90000 rise 2% hold 10s\n/watch BTCUSDT base 90000 fall 2% hold 10s\n"
-            "/limit     증거금 30% 고정\n"
+        return ("Bybit V8.0 롱/숏 데모 봇\n/test BTCUSDT 완화 반복\n/testlong BTCUSDT 즉시 롱 1회\n/testshort BTCUSDT 즉시 숏 1회\n/auto BTCUSDT 자동 반복 설정\n"
+            "/limit     증거금 50% 고정\n"
             "/run       감시 시작\n/pause     신규 주문 감시 정지\n"
-            "/status    현재 설정 확인\n/reset BTCUSDT  발동 상태 초기화\n/remove BTCUSDT 감시 제거\n/recover 미확정 진입 확인\n/leverage (10배 고정)\n/sl (10% 고정)\n/tp (10% 고정)\n/balance\n/available\n/position\n/history\n/close BTCUSDT\n/emergency 관리 대상 청산")
+            "/status    현재 설정 확인\n/recover 미확정 진입 확인\n/leverage (10배 고정)\n/sl 10 손절 ROI %\n/tp 10 익절 ROI %\n/window 3600 관찰 초\n/delta 300 변동폭 USDT\n/hold 180 유지 초\n/balance\n/available\n/position\n/history\n/close BTCUSDT\n/emergency 관리 대상 청산")
 
     def telegram_loop(self) -> None:
         self.say("봇이 시작됐습니다. " + ("Bybit 데모 거래" if DEMO else "실거래") + " 모드입니다. /help 를 확인하세요.")

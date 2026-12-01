@@ -63,7 +63,7 @@ class Bot:
         self.state["running"] = False
         for key, default in {"sl_pct":"10", "tp_pct":"10", "window_seconds":3600, "delta_usdt":"300", "hold_seconds":180}.items():
             self.state.setdefault(key, default)
-        self.state.setdefault("auto_symbol", "")
+        self.state["auto_symbol"] = "BTCUSDT"
         self.state.pop("watches", None)
         self.state.pop("limit_usdt", None)
         self.test_mode = False
@@ -124,7 +124,7 @@ class Bot:
             for secret in (self.token, self.api_key, self.api_secret):
                 if secret:
                     detail = detail.replace(secret, "[HIDDEN]")
-        self.say(f"⚠️ V8.4 {message}" + (f"\n원인: {detail[:500]}" if detail else "") + "\n/status 및 거래소 확인")
+        self.say(f"⚠️ V8.5 {message}" + (f"\n원인: {detail[:500]}" if detail else "") + "\n/status 및 거래소 확인")
 
     def sync_clock(self, force=False):
         # Use monotonic time so OS clock changes do not invalidate signatures.
@@ -238,7 +238,7 @@ class Bot:
     def available_usdt(self) -> Decimal:
         info = self.signed_request("GET", "/v5/account/info")
         if info.get("marginMode") != "ISOLATED_MARGIN":
-            raise RuntimeError("V8.4 requires verified isolated margin mode")
+            raise RuntimeError("V8.5 requires verified isolated margin mode")
         accounts = self.signed_request("GET", "/v5/account/wallet-balance", {"accountType": "UNIFIED", "coin": "USDT"})["list"]
         if len(accounts) != 1:
             raise RuntimeError("Unexpected account response")
@@ -394,7 +394,7 @@ class Bot:
             symbol = self.state.get('auto_symbol') or 'BTCUSDT'
             prices = [p for t,p in self.samples if now-t <= window]
             price = self.last_prices.get(symbol)
-            lines = [f"V8.4 {symbol} 감시 (KST)", self.status(),
+            lines = [f"V8.5 {symbol} 감시 (KST)", self.status(),
                      f"최근 수신 가격: {price}", f"관찰 표본: {len(prices)} / 최대 {window}초",
                      f"마지막 감시 틱 경과: {now-self.last_tick:.1f}초" if self.last_tick is not None else "감시 틱 없음"]
             if prices:
@@ -668,7 +668,7 @@ class Bot:
                     self.clear_auto()
                 return f"{cmd}: {self.state[key]} {unit} 저장 완료. " + ("신규 포지션부터 적용 (기존 보호 주문 유지)." if cmd in ("/sl", "/tp") else "정상 전략 감시 데이터 및 후보 초기화. 테스트 전략은 유지.")
             if cmd in ("/leverage", "/limit"):
-                return "V8.4 고정: 증거금 50%, 레버리지 10배"
+                return "V8.5 고정: 증거금 50%, 레버리지 10배"
             if cmd == "/available":
                 available = self.available_usdt()
                 return f"USDT sizing estimate: {available}\nMargin budget (50%): {available * ENTRY_RATIO}"
@@ -726,22 +726,6 @@ class Bot:
                     self.state["running"] = False
                     self.save()
                 return "단발 테스트 종료: /position 및 /status 확인. 자동 감시 정지."
-        if cmd in ("/auto", "/test") and len(parts) == 2:
-            with self.lock:
-                if self.state["running"] or self.state.get("pending") or self.state["managed"]:
-                    return "정지 및 관리 포지션/미확정 주문 정리 필요"
-                symbol = parts[1].upper()
-                if symbol != "BTCUSDT":
-                    return "V8.4 자동 반복은 BTCUSDT 전용"
-                if any(dec(p.get("size") or 0)>0 for p in self.positions(symbol)) or self.open_orders(symbol):
-                    return "기존 포지션/주문 존재"
-                self.state["auto_symbol"] = symbol
-                self.test_mode = cmd == "/test"
-                self.clear_auto()
-                self.save()
-                if self.ws and self.ws.sock and self.ws.sock.connected:
-                    self.ws.send(json.dumps({"op":"subscribe","args":[f"tickers.{symbol}"]}))
-                return "테스트 반복: 60초 / 1 USDT / 3초 / 잔액 50%" if self.test_mode else f"자동 반복 설정: {self.state['window_seconds']}초 / {self.state['delta_usdt']} USDT / {self.state['hold_seconds']}초 / TP {self.state['tp_pct']}% / SL {self.state['sl_pct']}%"
         if cmd == "/monitor":
             return self.monitor_report()
         if cmd == "/status":
@@ -767,9 +751,11 @@ class Bot:
             with self.lock:
                 if self.state.get("pending") or any(r.get("close_link") for r in self.state["managed"].values()):
                     return "Unresolved order; /run blocked. Check exchange."
-                if not self.state.get("auto_symbol"):
-                    return "먼저 /auto BTCUSDT 또는 /test BTCUSDT를 설정하세요."
-                if not self.state["running"]:
+                if self.state["running"]:
+                    return "이미 정상 자동매매 실행 중입니다."
+                self.state["auto_symbol"] = "BTCUSDT"
+                self.test_mode = False
+                if not self.state.get("pnl_start_ms"):
                     self.state["pnl_start_ms"] = int(time.time() * 1000)
                     self.state["pnl_records"] = {}
                 self.clear_auto()
@@ -787,13 +773,13 @@ class Bot:
 
     @staticmethod
     def help_text() -> str:
-        return ("Bybit V8.4 롱/숏 데모 봇\n/test BTCUSDT 완화 반복\n/testlong BTCUSDT 즉시 롱 1회\n/testshort BTCUSDT 즉시 숏 1회\n/auto BTCUSDT 자동 반복 설정\n"
+        return ("Bybit V8.5 롱/숏 데모 봇\n/testlong BTCUSDT 즉시 롱 1회\n/testshort BTCUSDT 즉시 숏 1회\n"
             "/limit     증거금 50% 고정\n"
-            "/run       감시 시작\n/pause     신규 주문 감시 정지\n"
+            "/run       BTCUSDT 정상 자동 반복 시작\n/pause     신규 주문 감시 정지\n"
             "/monitor   감시 가격/후보/유지 시간\n/status    현재 설정 확인\n/recover 미확정 진입 확인\n/leverage (10배 고정)\n/sl 10 손절 ROI %\n/tp 10 익절 ROI %\n/window 3600 관찰 초\n/delta 300 변동폭 USDT\n/hold 180 유지 초\n/balance\n/available\n/position\n/history\n/pnl 누적 실현 손익\n/pnlhistory 최근 청산 손익\n/close BTCUSDT\n/emergency 관리 대상 청산")
 
     def telegram_loop(self) -> None:
-        self.say("V8.4 봇이 시작됐습니다. " + ("Bybit 데모 거래" if DEMO else "실거래") + " 모드입니다. /help 를 확인하세요.")
+        self.say("V8.5 봇이 시작됐습니다. " + ("Bybit 데모 거래" if DEMO else "실거래") + " 모드입니다. /help 를 확인하세요.")
         while True:
             try:
                 updates = self.telegram("getUpdates", {"offset": self.last_update_id + 1, "timeout": 20, "allowed_updates": ["message"]})
